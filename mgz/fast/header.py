@@ -386,7 +386,26 @@ def string_block(data):
 
 
 def parse_de(data, version, save, skip=False):
-    """Parse DE-specific header."""
+    """Parse DE-specific header.
+
+    save_version 68.0 status: RESOLVED. Three structural changes vs.
+    earlier versions are fixed below and verified against 3 distinct
+    replays, all save_version 68.0, by byte-level inspection:
+      1. custom civ pool encoding (count field followed by one 4-byte
+         value instead of count*4 bytes)
+      2. an extra reserved field before `rated`
+      3. two extra settings strings near the achievements section --
+         adapted from happyleavesaoc/aoc-mgz PRs #139 and #142, which
+         address the same underlying change for save_version 67.0/67.2;
+         only this hunk from those PRs applies cleanly to 68.0 -- their
+         other hunk (an unconditional trailing de_string per player in
+         the loop below) does not match 68.0's data and was not adopted.
+    All three combined get parse_de() (and everything downstream: map,
+    players, scenario, lobby) parsing correctly end-to-end. Two further,
+    unrelated issues surfaced only after this function started returning
+    correct data -- see mgz/model/__init__.py's color/civilization
+    lookups and team-assignment logic (team_id == 0 handling).
+    """
     if version is not Version.DE:
         return None
     build = None
@@ -448,10 +467,27 @@ def parse_de(data, version, save, skip=False):
         custom_civ_selection = None
         if save >= 61.5:
             custom_civ_count = unpack('<I', data)
-            if save >= 63.0 and custom_civ_count > 0:
+            # NOTE: as of save_version 68.0 (confirmed against 3 replays, all
+            # save 68.0 -- no data points between 63.0 and 68.0 to pin the
+            # exact cutoff, so this may need adjusting once one surfaces),
+            # the civ pool is no longer serialized as `custom_civ_count`
+            # trailing civ ids (4 bytes each). Byte-level inspection shows:
+            #   - custom_civ_count == 0  -> 0 trailing bytes (unchanged)
+            #   - custom_civ_count > 0   -> exactly 4 trailing bytes total,
+            #     regardless of the count value (a single field -- possibly
+            #     a hash/bitmask of the pool -- replaces the per-id array).
+            # Reading the old N*4-byte array here consumes real header bytes
+            # (including the next field's de_string marker), corrupting
+            # every field read afterwards for that player slot (name,
+            # profile_id, handicap, ...) and eventually raising
+            # AssertionError in de_string() for a later slot or player.
+            # See docs/PIPELINE.md "Parsing bugs fixed".
+            if 68.0 > save >= 63.0 and custom_civ_count > 0:
                 custom_civ_selection = []
                 for _ in range(custom_civ_count):
                     custom_civ_selection.append(unpack('<I', data))
+            elif save >= 68.0 and custom_civ_count > 0:
+                custom_civ_selection = unpack('<I', data)
         de_string(data)
         data.read(1)
         ai_name = de_string(data)
@@ -499,6 +535,17 @@ def parse_de(data, version, save, skip=False):
             if save >= 64.3:
                 data.read(4)
     data.read(4)
+    if save >= 68.0:
+        # NOTE: an extra 4 bytes appear here as of save_version 68.0 (same
+        # caveat as the custom-civ-array change above: unconfirmed exact
+        # cutoff, no data points between 63.0 and 68.0). Content is 0 across
+        # 3 distinct replays (not game-specific data, so likely a new
+        # reserved/flag field rather than variable-length data) -- verified
+        # by cross-checking rated/allow_specs/spec_delay come out as sane
+        # values (1/1/120 vs. garbage without this skip) and that
+        # string_block's leading crc + de_string marker land exactly where
+        # expected afterwards. See docs/PIPELINE.md "Parsing bugs fixed".
+        data.read(4)
     rated = unpack('b', data)
     allow_specs = unpack('b', data)
     visibility = unpack('<I', data)
@@ -553,6 +600,17 @@ def parse_de(data, version, save, skip=False):
         data.read(c * 4)
     if not skip:
         de_string(data)
+        if save >= 67.2:
+            # Adapted from happyleavesaoc/aoc-mgz PRs #139 and #142 (both
+            # add this same hunk for save_version 67.2/67.0 respectively,
+            # "Last Chieftains" era). This is the fix that unblocks
+            # everything downstream of parse_de() for save_version 68.0 --
+            # without it, parse_metadata() reads num_players=0. See
+            # docs/PIPELINE.md "Parsing bugs fixed" for the full account,
+            # including why the *other* hunk in those PRs (a trailing
+            # de_string per player in the loop above) does NOT apply here.
+            de_string(data)
+            de_string(data)
         data.read(8)
         if save >= 37:
             timestamp, x = unpack('<II', data)
